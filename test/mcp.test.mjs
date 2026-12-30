@@ -73,6 +73,18 @@ test('auto-approve is refused unless the machine owner turned it on', async (t) 
   assert.equal(allowed.data.status, 'running')
 })
 
+test('a check command is refused unless the machine owner turned it on', async (t) => {
+  const off = await connect(t, 'opencode-ok')
+  const refused = await off.call('delegate_start', { tool: 'opencode', dir: project(), task: 't', verify: 'node -v' })
+  assert.ok(refused.isError)
+  assert.match(refused.text, /DELEGATE_ALLOW_VERIFY/)
+
+  const on = await connect(t, 'opencode-ok', { DELEGATE_ALLOW_VERIFY: '1' })
+  const { data } = await on.call('delegate_start', { tool: 'opencode', dir: project(), task: 't', verify: 'node -v' })
+  const done = await on.call('delegate_result', { job_id: data.job_id })
+  assert.equal(done.data.verify.passed, true)
+})
+
 test('mistakes come back as readable errors', async (t) => {
   const { call } = await connect(t, 'agy-ok')
   assert.match((await call('delegate_start', { tool: 'agy', dir: 'relative/path', task: 't' })).text, /absolute/)

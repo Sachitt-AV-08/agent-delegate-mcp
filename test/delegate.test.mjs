@@ -40,14 +40,15 @@ test('agy: edits allowed, commands not auto-approved by default', async () => {
   const { dir, env, seen } = setup('agy-ok')
   await run({ tool: 'agy', dir, task: 'do it', env })
   const { argv, cwd } = seen()
-  assert.deepEqual(argv, ['-p', 'do it', '--output-format', 'stream-json', '--mode', 'accept-edits', '--no-server'])
+  assert.deepEqual(argv.slice(0, -2), ['-p', 'do it', '--output-format', 'stream-json', '--mode', 'accept-edits', '--no-server'])
+  assert.equal(argv.at(-2), '--log-file')
   assert.equal(fs.realpathSync(cwd), fs.realpathSync(dir))
 })
 
 test('agy: session, model and auto are passed through', async () => {
   const { dir, env, seen } = setup('agy-ok')
   await run({ tool: 'agy', dir, task: 't', session: 'abc', model: 'm1', auto: true, env })
-  assert.deepEqual(seen().argv.slice(7), ['--conversation', 'abc', '--model', 'm1', '--dangerously-skip-permissions'])
+  assert.deepEqual(seen().argv.slice(7, -2), ['--conversation', 'abc', '--model', 'm1', '--dangerously-skip-permissions'])
 })
 
 test('opencode: reports done, session and reply', async () => {

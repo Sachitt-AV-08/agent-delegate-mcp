@@ -42,7 +42,7 @@ For that form, clone this repository and run `npm install` in it first.
 
 | Tool | What it does |
 |---|---|
-| `delegate_start` | Start a task: `tool`, `dir`, `task`, optional `session`, `model`, `timeout_sec`, `auto`. Returns a `job_id` |
+| `delegate_start` | Start a task: `tool`, `dir`, `task`, optional `session`, `model`, `fallback`, `review`, `verify`, `timeout_sec`, `auto`. Returns a `job_id` |
 | `delegate_result` | Wait up to 55 seconds for that job. Call again while it is `running` |
 | `delegate_cancel` | Stop a job |
 | `delegate_tools` | Show which agents are installed |
@@ -52,11 +52,29 @@ the files `changed`, and any `denied` permissions.
 
 | `status` | Meaning |
 |---|---|
-| `done` | finished. This does not mean the code is right: check it |
+| `done` | finished, and the `verify` command passed if you gave one |
+| `verify_failed` | the agent finished but your `verify` command failed |
+| `quota` | the model is out of quota or rate limited |
 | `blocked` | a needed permission was refused |
 | `timeout` | stopped at the time limit; files may be half edited |
 | `cancelled` | stopped on request; files may be half edited |
 | `failed` | see `error` |
+
+## Checking, reviewing and fallback
+
+- **`verify`** runs a command such as `npm test` after the agent finishes and
+  reports its exit code and output. Over MCP it is off unless the server has
+  `DELEGATE_ALLOW_VERIFY=1`, because it runs a shell command without your client's
+  own permission prompt. An agent that edits tests or `package.json` can change
+  what the command does, so still read `changed`.
+- **`review`** uses the agent's plan mode and tells it to only read. If any file
+  changes anyway, the run is `failed`.
+- **`fallback`** lists models to try in order when one is out of quota or signed
+  out. It only retries while no file has changed. `agy` quota detection reads its
+  log, and has been tested with a simulated log line, not a really exhausted quota.
+- Replies over 20,000 characters are cut and marked `truncated`.
+
+Without `verify`, `done` does not mean the code is right: check it.
 
 One job at a time per folder. Jobs are forgotten when the server restarts.
 `changed` compares the folder before and after, so edits you make meanwhile appear
@@ -81,6 +99,7 @@ The other agent changes files on your machine. Commit first, so you can review o
 |---|---|
 | `DELEGATE_AGY_BIN`, `DELEGATE_OPENCODE_BIN` | full path, if a tool is not found |
 | `DELEGATE_ALLOW_AUTO` | set to `1` to permit `auto` |
+| `DELEGATE_ALLOW_VERIFY` | set to `1` to permit `verify` over MCP |
 
 ## Command line
 
@@ -90,7 +109,13 @@ The same thing without MCP:
 agent-delegate agy --dir C:\code\myproject "Fix the failing test in median.mjs"
 ```
 
-`agent-delegate --help` lists the options.
+`agent-delegate --help` lists the options, including `--verify`, `--review` and `--fallback`.
+
+## Credits
+
+The ideas of checking results and of switching models when quota runs out were
+prompted by [agent-relay](https://github.com/akashpandey/agent-relay) and
+[agy-bridge](https://github.com/sshahzaiib/agy-bridge). No code was copied.
 
 ## Development
 

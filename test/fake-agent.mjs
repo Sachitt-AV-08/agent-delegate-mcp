@@ -36,6 +36,29 @@ if (mode === 'opencode-auth') {
   process.exitCode = 1
 }
 
+// Out of quota on model "empty" (opencode: an error; agy: a log line, then silence). Fine otherwise.
+if (mode === 'quota') {
+  const at = argv.indexOf('--model')
+  if (at !== -1 && argv[at + 1] === 'empty') {
+    const log = argv[argv.indexOf('--log-file') + 1]
+    if (argv.includes('--log-file')) {
+      fs.writeFileSync(log, 'E0101 RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity. Resets in 4h24m10s.\n')
+      setInterval(() => {}, 1000)
+    } else {
+      out({ type: 'error', sessionID: 'ses_q', error: { message: 'Rate limit exceeded', status: 429 } })
+      process.exitCode = 1
+    }
+  } else if (argv.includes('--log-file')) {
+    out({ event: 'result', result: { conversation_id: 'conv-q', status: 'SUCCESS', response: 'ok' } })
+  } else {
+    out({ type: 'text', sessionID: 'ses_ok', part: { text: 'ok' } })
+  }
+}
+
+if (mode === 'long-reply') out({ type: 'text', sessionID: 'ses_l', part: { text: 'x'.repeat(50000) } })
+
+if (mode === 'opencode-read') out({ type: 'text', sessionID: 'ses_r', part: { text: 'Looks wrong on line 1.' } })
+
 if (mode === 'crash') {
   process.stderr.write('Configuration is invalid\n')
   process.exitCode = 3

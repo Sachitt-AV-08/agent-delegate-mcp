@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // One command for handing a coding task to Antigravity (agy) or opencode.
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,22 +11,30 @@ import { parseArgs } from 'node:util'
 const IGNORED = new Set(['.git', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.next', 'target'])
 // Windows caps a command line near 32k characters and the task travels on it.
 const MAX_TASK = 30000
+// A reply lands in the calling agent's context, so it is capped.
+const MAX_REPLY = 20000
+const VERIFY_TIMEOUT_SEC = 600
+const REVIEW_PREFIX = 'Review only: do not edit any file and do not run any command. Read the files you need and report what you find.\n\n'
+const OUT_OF_QUOTA = /rate.?limit|quota|too many requests|resource.?exhausted/i
 
 const TOOLS = {
   agy: {
     onPath: ['agy'],
     installed: (env, p) => (env.LOCALAPPDATA ? [p.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')] : []),
     fallback: (env, p) => (env.HOME ? [p.join(env.HOME, '.local', 'bin', 'agy')] : []),
-    args: ({ task, session, model, auto }) => [
+    args: ({ task, session, model, auto, review, logFile }) => [
       '-p', task,
       '--output-format', 'stream-json',
-      '--mode', 'accept-edits',
+      '--mode', review ? 'plan' : 'accept-edits',
       // Without this agy may hand the work to a shared server that outlives a timeout.
       '--no-server',
       ...(session ? ['--conversation', session] : []),
       ...(model ? ['--model', model] : []),
       ...(auto ? ['--dangerously-skip-permissions'] : []),
+      '--log-file', logFile,
     ],
+    // Out of quota, agy retries silently until the timeout. Only its log says so.
+    logQuota: (log) => /RESOURCE_EXHAUSTED \(code 429\)[^\n]*Resets in ((?:\d+h)?(?:\d+m)?(?:\d+s)?)/.exec(log)?.[1],
     read(event, result) {
       if (event.event === 'init') result.sessionId = event.conversation_id
       if (event.event === 'step_update') {
@@ -56,13 +65,14 @@ const TOOLS = {
     onPath: ['opencode2', 'opencode'],
     installed: (env, p) => (env.APPDATA ? [p.join(env.APPDATA, 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')] : []),
     fallback: () => [],
-    args: ({ task, session, model, auto }) => [
+    args: ({ task, session, model, auto, review }) => [
       'run', '--format', 'json',
       // A private server, so stopping this process stops the work.
       '--standalone',
       ...(session ? ['--session', session] : []),
       ...(model ? ['--model', model] : []),
       ...(auto ? ['--auto'] : []),
+      ...(review ? ['--agent', 'plan'] : []),
       '--', task,
     ],
     read(event, result) {
@@ -71,7 +81,11 @@ const TOOLS = {
         result.finished = true
         result.reply = event.part.text.trim()
       }
-      if (event.type === 'error') result.error = event.error?.message ?? JSON.stringify(event.error)
+      if (event.type === 'error') {
+        result.error = event.error?.message ?? JSON.stringify(event.error)
+        if (event.error?.status === 429 || OUT_OF_QUOTA.test(result.error)) result.quota = true
+        if (event.error?.type === 'provider.auth') result.retryable = true
+      }
       if (event.type === 'tool_use') {
         const { tool, state } = event.part
         const line = `${tool} ${state.input?.command ?? state.input?.path ?? ''}`.trim()
@@ -130,75 +144,151 @@ function diff(before, after) {
 
 function killTree(child) {
   if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
-  else process.kill(-child.pid, 'SIGKILL')
+  else {
+    try { process.kill(-child.pid, 'SIGKILL') } catch { /* already gone */ }
+  }
 }
 
-export async function run({ tool, dir, task, session, model, auto = false, timeoutSec = 900, env = process.env, onProgress = () => {}, signal }) {
-  const adapter = TOOLS[tool]
-  if (!adapter) throw new Error(`tool must be one of: ${Object.keys(TOOLS).join(', ')}`)
-  const root = path.resolve(dir ?? '.')
-  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`folder not found: ${root}`)
-  if (!task?.trim()) throw new Error('no task given')
-  if (task.length > MAX_TASK) throw new Error(`task is over ${MAX_TASK} characters: put the detail in a file in the folder and point to it`)
+// Starts a program and resolves with its exit code, stopping the whole process tree on timeout or cancel.
+function execute(file, args, { cwd, env, timeoutSec, signal, shell = false, onStdout, onStderr, watch }) {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, {
+      cwd,
+      env: { ...env, PWD: cwd },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      shell,
+    })
+    let timedOut = false
+    const stop = () => killTree(child)
+    const timer = setTimeout(() => { timedOut = true; stop() }, timeoutSec * 1000)
+    const poll = watch && setInterval(() => watch(stop), 1000)
+    signal?.addEventListener('abort', stop, { once: true })
+    if (signal?.aborted) stop()
+    const finish = (code, error) => {
+      clearTimeout(timer)
+      clearInterval(poll)
+      signal?.removeEventListener('abort', stop)
+      resolve({ code, timedOut, error })
+    }
+    child.stdout.setEncoding('utf8').on('data', onStdout)
+    child.stderr.setEncoding('utf8').on('data', onStderr)
+    child.on('error', (e) => finish(-1, e.message))
+    child.on('close', (code) => finish(code))
+  })
+}
 
+// One call to one tool with one model.
+async function attempt({ tool, root, task, session, model, auto, review, timeoutSec, env, onProgress, signal }) {
+  const adapter = TOOLS[tool]
   let bin = findBin(tool, env)
   if (!bin) throw new Error(`${tool} not found: install it or set DELEGATE_${tool.toUpperCase()}_BIN to its path`)
-  let args = adapter.args({ task, session, model, auto })
+  const logFile = path.join(os.tmpdir(), `delegate-${randomUUID()}.log`)
+  let args = adapter.args({ task, session, model, auto, review, logFile })
   if (bin.endsWith('.mjs')) [bin, args] = [process.execPath, [bin, ...args]]
 
-  const result = { status: 'failed', tool, sessionId: session ?? null, reply: '', changed: null, denied: [], error: null, durationSec: 0 }
-  const before = snapshot(root)
-  const started = Date.now()
+  const result = { status: 'failed', sessionId: session ?? null, reply: '', denied: [], error: null }
   let stderr = ''
   let buffer = ''
-  let timedOut = false
-
   const handle = (line) => {
     let event
     try { event = JSON.parse(line) } catch { return }
     const progress = adapter.read(event, result)
     if (progress) onProgress(progress)
   }
+  const checkQuota = (stop) => {
+    if (!adapter.logQuota || result.quota) return
+    let log
+    try { log = fs.readFileSync(logFile, 'utf8') } catch { return }
+    const resets = adapter.logQuota(log)
+    if (!resets) return
+    result.quota = true
+    result.error = `out of quota${model ? ` for ${model}` : ''}, resets in ${resets}`
+    stop?.()
+  }
 
-  const code = await new Promise((resolve) => {
-    const child = spawn(bin, args, {
-      cwd: root,
-      env: { ...env, PWD: root },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-    })
-    const timer = setTimeout(() => { timedOut = true; killTree(child) }, timeoutSec * 1000)
-    const cancel = () => killTree(child)
-    signal?.addEventListener('abort', cancel, { once: true })
-    if (signal?.aborted) cancel()
-    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+  const ended = await execute(bin, args, {
+    cwd: root, env, timeoutSec, signal,
+    watch: adapter.logQuota && checkQuota,
+    onStdout: (chunk) => {
       const lines = (buffer + chunk).split('\n')
       buffer = lines.pop()
       lines.forEach(handle)
-    })
-    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-4000) })
-    child.on('error', (e) => { clearTimeout(timer); stderr = e.message; resolve(-1) })
-    child.on('close', (c) => { clearTimeout(timer); resolve(c) })
+    },
+    onStderr: (chunk) => { stderr = (stderr + chunk).slice(-4000) },
   })
   if (buffer) handle(buffer)
-
-  result.changed = diff(before, snapshot(root))
-  result.durationSec = Math.round((Date.now() - started) / 1000)
-  const { finished } = result
-  delete result.finished
+  if (!result.finished) checkQuota()
+  fs.rmSync(logFile, { force: true })
 
   if (signal?.aborted) {
     result.status = 'cancelled'
-  } else if (timedOut) {
+  } else if (result.quota) {
+    result.status = 'quota'
+  } else if (ended.timedOut) {
     result.status = 'timeout'
     result.error = `stopped after ${timeoutSec}s`
   } else if (result.denied.length) {
     result.status = 'blocked'
-  } else if (code === 0 && finished && !result.error) {
+  } else if (ended.code === 0 && result.finished && !result.error) {
     result.status = 'done'
   } else {
-    result.error ??= stderr.replace(/\x1b\[[0-9;]*m/g, '').trim() || `exited with code ${code} and no reply`
+    result.error ??= (ended.error ?? stderr).replace(/\x1b\[[0-9;]*m/g, '').trim() || `exited with code ${ended.code} and no reply`
   }
+  return result
+}
+
+async function check(command, { root, env, signal }) {
+  let output = ''
+  const keep = (chunk) => { output = (output + chunk).slice(-4000) }
+  const { code, timedOut } = await execute(command, [], {
+    cwd: root, env, signal, shell: true, timeoutSec: VERIFY_TIMEOUT_SEC, onStdout: keep, onStderr: keep,
+  })
+  return { command, passed: code === 0 && !timedOut, exitCode: code, output: output.trim() }
+}
+
+export async function run({ tool, dir, task, session, model, fallback = [], review = false, verify, auto = false, timeoutSec = 900, env = process.env, onProgress = () => {}, signal }) {
+  if (!TOOLS[tool]) throw new Error(`tool must be one of: ${Object.keys(TOOLS).join(', ')}`)
+  const root = path.resolve(dir ?? '.')
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`folder not found: ${root}`)
+  if (!task?.trim()) throw new Error('no task given')
+  if (review && (auto || verify)) throw new Error('review cannot be combined with auto or verify')
+  const prompt = review ? REVIEW_PREFIX + task : task
+  if (prompt.length > MAX_TASK) throw new Error(`task is over ${MAX_TASK} characters: put the detail in a file in the folder and point to it`)
+
+  const before = snapshot(root)
+  const started = Date.now()
+  const attempts = []
+  let last
+  let changed
+  for (const candidate of [model, ...fallback]) {
+    last = await attempt({ tool, root, task: prompt, session, model: candidate, auto, review, timeoutSec, env, onProgress, signal })
+    changed = diff(before, snapshot(root))
+    attempts.push({ model: candidate ?? 'default', status: last.status, error: last.error })
+    const touched = changed.added.length + changed.modified.length + changed.deleted.length
+    // Another model is only safe to try while the folder is as we found it.
+    if (touched || !(last.status === 'quota' || (last.status === 'failed' && last.retryable))) break
+    if (candidate !== [model, ...fallback].at(-1)) onProgress(`${candidate ?? 'default model'} unavailable, trying the next model`)
+  }
+
+  const result = {
+    status: last.status, tool, sessionId: last.sessionId, reply: last.reply.slice(0, MAX_REPLY),
+    changed, denied: last.denied, error: last.error, durationSec: 0,
+  }
+  if (last.reply.length > MAX_REPLY) result.truncated = true
+  if (attempts.length > 1) result.attempts = attempts
+  if (review && result.status !== 'cancelled' && (changed.added.length || changed.modified.length || changed.deleted.length)) {
+    result.status = 'failed'
+    result.error = 'the review changed files: check the diff and undo what you do not want'
+  }
+  // Run the check after listing changes, so files it writes are not blamed on the agent.
+  if (verify && result.status === 'done') {
+    onProgress(`checking: ${verify}`)
+    result.verify = await check(verify, { root, env, signal })
+    if (signal?.aborted) result.status = 'cancelled'
+    else if (!result.verify.passed) result.status = 'verify_failed'
+  }
+  result.durationSec = Math.round((Date.now() - started) / 1000)
   return result
 }
 
@@ -208,11 +298,15 @@ const USAGE = `Usage: node delegate.mjs <agy|opencode> [options] <task...>
   --task-file <file>   read the task from a file
   --session <id>       continue an earlier run
   --model <id>         model to use
+  --fallback <ids>     comma-separated models to try if that one is out of quota or signed out
+  --review             plan mode: read and report, change nothing
+  --verify <command>   run this afterwards, for example "npm test"
   --timeout <seconds>  stop after this long (default: 900)
   --auto               auto-approve permissions (agy: everything, including commands)
 
 Progress goes to stderr, one JSON result to stdout.
-Exit code: 0 done, 2 blocked on a permission, 3 timeout, 1 failed.`
+Exit code: 0 done, 2 blocked on a permission, 3 timeout, 4 check failed,
+5 out of quota, 1 failed.`
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -224,6 +318,9 @@ async function main() {
       model: { type: 'string' },
       timeout: { type: 'string' },
       auto: { type: 'boolean' },
+      fallback: { type: 'string' },
+      review: { type: 'boolean' },
+      verify: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   })
@@ -239,11 +336,14 @@ async function main() {
     session: values.session,
     model: values.model,
     auto: values.auto,
+    fallback: values.fallback?.split(',').filter(Boolean),
+    review: values.review,
+    verify: values.verify,
     timeoutSec,
     onProgress: (line) => process.stderr.write(`[${tool}] ${line}${os.EOL}`),
   })
   console.log(JSON.stringify(result, null, 2))
-  process.exitCode = { done: 0, blocked: 2, timeout: 3 }[result.status] ?? 1
+  process.exitCode = { done: 0, blocked: 2, timeout: 3, verify_failed: 4, quota: 5 }[result.status] ?? 1
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
