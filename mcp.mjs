@@ -36,7 +36,7 @@ async function settle(j, seconds) {
   return view(j)
 }
 
-function start({ tool, dir, task, session, model, fallback, review, verify, timeout_sec, auto }) {
+function start({ tool, dir, task, session, model, fallback, review, verify, isolate, timeout_sec, auto }) {
   // A shell command from the client would slip past the client's own permission prompts.
   if (verify && process.env.DELEGATE_ALLOW_VERIFY !== '1') {
     throw new Error('verify is off. Only the owner of this machine can enable it, by setting DELEGATE_ALLOW_VERIFY=1 in the server config. Run the check yourself instead.')
@@ -48,12 +48,13 @@ function start({ tool, dir, task, session, model, fallback, review, verify, time
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`folder not found: ${dir}`)
   if (!findBin(tool)) throw new Error(`${tool} not found: install it or set DELEGATE_${tool.toUpperCase()}_BIN to its path`)
   // Two agents in one folder overwrite each other and confuse the list of changed files.
-  const busy = [...jobs.values()].find((j) => !j.result && (within(j.dir, dir) || within(dir, j.dir)))
-  if (busy) throw new Error(`job ${busy.id} is already running in ${busy.dir}: wait for it or cancel it`)
+  // An isolated job works in its own checkout, so it neither blocks a folder nor is blocked.
+  const busy = !isolate && [...jobs.values()].find((j) => !j.result && !j.isolate && (within(j.dir, dir) || within(dir, j.dir)))
+  if (busy) throw new Error(`job ${busy.id} is already running in ${busy.dir}: wait for it, cancel it, or set isolate to run alongside it`)
 
-  const j = { id: randomUUID().slice(0, 8), tool, dir: path.resolve(dir), started: Date.now(), progress: [], stop: new AbortController() }
+  const j = { id: randomUUID().slice(0, 8), isolate, tool, dir: path.resolve(dir), started: Date.now(), progress: [], stop: new AbortController() }
   j.done = run({
-    tool, dir, task, session, model, fallback, review, verify, auto, timeoutSec: timeout_sec, signal: j.stop.signal,
+    tool, dir, task, session, model, fallback, review, verify, isolate, auto, timeoutSec: timeout_sec, signal: j.stop.signal,
     onProgress: (line) => { j.progress = [...j.progress, line].slice(-10) },
   }).then(
     (result) => { j.result = result },
@@ -64,7 +65,7 @@ function start({ tool, dir, task, session, model, fallback, review, verify, time
 }
 
 function createServer() {
-  const server = new McpServer({ name: 'agent-delegate', version: '0.2.0' })
+  const server = new McpServer({ name: 'agent-delegate', version: '0.3.0' })
 
   server.registerTool('delegate_start', {
     description: 'Start a coding task with Antigravity (agy) or opencode in a project folder. Returns a job_id at once; get the outcome with delegate_result. The other agent edits files on disk, so review the diff and run the tests yourself afterwards. It starts with no knowledge of this conversation: put everything it needs in the task. agy refuses shell commands unless the user allowed them, so do not ask it to run tests. opencode follows the user\'s own permission config and may run commands.',
@@ -75,6 +76,7 @@ function createServer() {
       session: z.string().optional().describe('sessionId from an earlier result, to continue it'),
       model: z.string().optional().describe('Model id. Omit for the tool\'s default'),
       fallback: z.array(z.string()).optional().describe('Models to try, in order, if that one is out of quota or signed out'),
+      isolate: z.boolean().optional().describe('Work on a new git branch in a separate worktree. Set this to run several tasks on one project at once; merge the branch afterwards'),
       review: z.boolean().optional().describe('Plan mode: the agent reads and reports, and must change nothing'),
       verify: z.string().optional().describe('Command to run in the folder afterwards, such as "npm test". Refused unless the user enabled it'),
       timeout_sec: z.number().int().positive().max(3600).optional().describe('Default 900'),

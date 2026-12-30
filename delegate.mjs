@@ -247,7 +247,61 @@ async function check(command, { root, env, signal }) {
   return { command, passed: code === 0 && !timedOut, exitCode: code, output: output.trim() }
 }
 
-export async function run({ tool, dir, task, session, model, fallback = [], review = false, verify, auto = false, timeoutSec = 900, env = process.env, onProgress = () => {}, signal }) {
+function git(cwd, ...args) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  return { ok: r.status === 0, out: (r.stdout ?? '').trim(), err: (r.stderr ?? r.error?.message ?? '').trim() }
+}
+
+// A separate checkout on its own branch, so several agents can work on one project at once.
+function createWorktree(root, env) {
+  const top = git(root, 'rev-parse', '--show-toplevel')
+  if (!top.ok || !git(root, 'rev-parse', '--verify', 'HEAD').ok) {
+    throw new Error('isolate needs a git repository with at least one commit')
+  }
+  const sub = git(root, 'rev-parse', '--show-prefix').out
+  const id = randomUUID().slice(0, 8)
+  const home = env.DELEGATE_WORKTREE_DIR || path.join(os.homedir(), '.agent-delegate', 'worktrees')
+  const worktree = path.join(home, id)
+  const branch = `delegate/${id}`
+  fs.mkdirSync(home, { recursive: true })
+  const dirty = git(root, 'status', '--porcelain').out !== ''
+  const added = git(root, 'worktree', 'add', '-q', '-b', branch, worktree)
+  if (!added.ok) throw new Error(`could not create a worktree: ${added.err}`)
+  const dir = path.join(worktree, sub)
+  fs.mkdirSync(dir, { recursive: true })
+  return { repo: path.resolve(top.out), worktree, branch, dir, dirty }
+}
+
+function removeWorktree({ repo, worktree, branch }) {
+  git(repo, 'worktree', 'remove', '--force', worktree)
+  git(repo, 'branch', '-D', branch)
+}
+
+// Commits the agent's work to its branch. Hooks run as usual, so this can fail.
+function finishWorktree(tree, task) {
+  if (git(tree.worktree, 'status', '--porcelain').out === '') {
+    // The agent may have committed by itself, which also leaves the folder clean.
+    if (git(tree.repo, 'rev-list', '--count', `HEAD..${tree.branch}`).out === '0') {
+      removeWorktree(tree)
+      return null
+    }
+  }
+  const info = { branch: tree.branch, worktree: tree.worktree, merge: `git merge ${tree.branch}` }
+  const notes = tree.dirty ? ['the agent did not see your uncommitted changes'] : []
+  if (git(tree.worktree, 'status', '--porcelain').out !== '') {
+    git(tree.worktree, 'add', '-A')
+    const committed = git(tree.worktree, 'commit', '-qm', `delegate: ${task.split('\n')[0].slice(0, 60)}`)
+    if (!committed.ok) {
+      delete info.merge
+      notes.push(`could not commit, so the changes are only in the worktree: ${committed.err.slice(-500)}`)
+    }
+  }
+  info.cleanup = `git worktree remove "${tree.worktree}" && git branch -d ${tree.branch}`
+  if (notes.length) info.note = notes.join('. ')
+  return info
+}
+
+export async function run({ tool, dir, task, session, model, fallback = [], review = false, verify, isolate = false, auto = false, timeoutSec = 900, env = process.env, onProgress = () => {}, signal }) {
   if (!TOOLS[tool]) throw new Error(`tool must be one of: ${Object.keys(TOOLS).join(', ')}`)
   const root = path.resolve(dir ?? '.')
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`folder not found: ${root}`)
@@ -256,14 +310,16 @@ export async function run({ tool, dir, task, session, model, fallback = [], revi
   const prompt = review ? REVIEW_PREFIX + task : task
   if (prompt.length > MAX_TASK) throw new Error(`task is over ${MAX_TASK} characters: put the detail in a file in the folder and point to it`)
 
-  const before = snapshot(root)
+  const tree = isolate ? createWorktree(root, env) : null
+  const workdir = tree?.dir ?? root
+  const before = snapshot(workdir)
   const started = Date.now()
   const attempts = []
   let last
   let changed
   for (const candidate of [model, ...fallback]) {
-    last = await attempt({ tool, root, task: prompt, session, model: candidate, auto, review, timeoutSec, env, onProgress, signal })
-    changed = diff(before, snapshot(root))
+    last = await attempt({ tool, root: workdir, task: prompt, session, model: candidate, auto, review, timeoutSec, env, onProgress, signal })
+    changed = diff(before, snapshot(workdir))
     attempts.push({ model: candidate ?? 'default', status: last.status, error: last.error })
     const touched = changed.added.length + changed.modified.length + changed.deleted.length
     // Another model is only safe to try while the folder is as we found it.
@@ -284,11 +340,13 @@ export async function run({ tool, dir, task, session, model, fallback = [], revi
   // Run the check after listing changes, so files it writes are not blamed on the agent.
   if (verify && result.status === 'done') {
     onProgress(`checking: ${verify}`)
-    result.verify = await check(verify, { root, env, signal })
+    result.verify = await check(verify, { root: workdir, env, signal })
     if (signal?.aborted) result.status = 'cancelled'
     else if (!result.verify.passed) result.status = 'verify_failed'
   }
   result.durationSec = Math.round((Date.now() - started) / 1000)
+  const isolated = tree && finishWorktree(tree, task)
+  if (isolated) result.isolated = isolated
   return result
 }
 
@@ -299,6 +357,7 @@ const USAGE = `Usage: node delegate.mjs <agy|opencode> [options] <task...>
   --session <id>       continue an earlier run
   --model <id>         model to use
   --fallback <ids>     comma-separated models to try if that one is out of quota or signed out
+  --isolate            work on a new branch in a separate git worktree
   --review             plan mode: read and report, change nothing
   --verify <command>   run this afterwards, for example "npm test"
   --timeout <seconds>  stop after this long (default: 900)
@@ -320,6 +379,7 @@ async function main() {
       auto: { type: 'boolean' },
       fallback: { type: 'string' },
       review: { type: 'boolean' },
+      isolate: { type: 'boolean' },
       verify: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -338,6 +398,7 @@ async function main() {
     auto: values.auto,
     fallback: values.fallback?.split(',').filter(Boolean),
     review: values.review,
+    isolate: values.isolate,
     verify: values.verify,
     timeoutSec,
     onProgress: (line) => process.stderr.write(`[${tool}] ${line}${os.EOL}`),

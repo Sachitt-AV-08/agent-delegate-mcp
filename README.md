@@ -42,7 +42,7 @@ For that form, clone this repository and run `npm install` in it first.
 
 | Tool | What it does |
 |---|---|
-| `delegate_start` | Start a task: `tool`, `dir`, `task`, optional `session`, `model`, `fallback`, `review`, `verify`, `timeout_sec`, `auto`. Returns a `job_id` |
+| `delegate_start` | Start a task: `tool`, `dir`, `task`, optional `session`, `model`, `fallback`, `review`, `verify`, `isolate`, `timeout_sec`, `auto`. Returns a `job_id` |
 | `delegate_result` | Wait up to 55 seconds for that job. Call again while it is `running` |
 | `delegate_cancel` | Stop a job |
 | `delegate_tools` | Show which agents are installed |
@@ -60,6 +60,21 @@ the files `changed`, and any `denied` permissions.
 | `cancelled` | stopped on request; files may be half edited |
 | `failed` | see `error` |
 
+## Several tasks at once
+
+Set `isolate` to give a task its own git worktree and `delegate/<id>` branch, so
+agy and opencode can work on one project at the same time:
+
+1. Start one job per task, each with `isolate: true`.
+2. Wait for each. A job that changed files returns `isolated.branch`,
+   `isolated.worktree`, a `merge` command and a `cleanup` command.
+3. Read each diff, then merge. Tasks that touch the same lines will conflict.
+
+The project needs at least one commit. Agents start from the last commit, so they
+do not see uncommitted work, and a new worktree has no `node_modules` or other
+ignored files, so a `verify` command may need to install them first. Worktrees are
+kept in `~/.agent-delegate/worktrees` until you clean them up.
+
 ## Checking, reviewing and fallback
 
 - **`verify`** runs a command such as `npm test` after the agent finishes and
@@ -76,7 +91,7 @@ the files `changed`, and any `denied` permissions.
 
 Without `verify`, `done` does not mean the code is right: check it.
 
-One job at a time per folder. Jobs are forgotten when the server restarts.
+Without `isolate`, one job at a time per folder. Jobs are forgotten when the server restarts.
 `changed` compares the folder before and after, so edits you make meanwhile appear
 in it too. It skips `.git`, `node_modules`, `dist`, `build` and similar folders.
 
@@ -109,7 +124,7 @@ The same thing without MCP:
 agent-delegate agy --dir C:\code\myproject "Fix the failing test in median.mjs"
 ```
 
-`agent-delegate --help` lists the options, including `--verify`, `--review` and `--fallback`.
+`agent-delegate --help` lists the options, including `--verify`, `--review`, `--fallback` and `--isolate`.
 
 ## Credits
 
