@@ -59,6 +59,41 @@ if (mode === 'long-reply') out({ type: 'text', sessionID: 'ses_l', part: { text:
 
 if (mode === 'opencode-read') out({ type: 'text', sessionID: 'ses_r', part: { text: 'Looks wrong on line 1.' } })
 
+// Stops talking on model "stuck"; "stuck-edit" changes a file first. Fine otherwise.
+if (mode === 'stall') {
+  const model = argv[argv.indexOf('--model') + 1]
+  if (model === 'stuck' || model === 'stuck-edit') {
+    if (model === 'stuck-edit') fs.writeFileSync('new.txt', 'half')
+    out({ type: 'step_start', sessionID: 'ses_s', part: {} })
+    setInterval(() => {}, 1000)
+  } else out({ type: 'text', sessionID: 'ses_s', part: { text: 'ok' } })
+}
+
+// Slow, but it keeps reporting.
+if (mode === 'slow') {
+  let n = 0
+  const timer = setInterval(() => {
+    if (++n < 6) return out({ type: 'step_start', sessionID: 'ses_w', part: {} })
+    clearInterval(timer)
+    out({ type: 'text', sessionID: 'ses_w', part: { text: 'ok' } })
+  }, 500)
+}
+
+// Refused one command, then did the work another way.
+if (mode === 'denied-then-done' || mode === 'denied-then-failed') {
+  fs.writeFileSync('new.txt', 'hi')
+  out({ type: 'tool_use', sessionID: 'ses_d', part: { tool: 'bash', state: { status: 'error', input: { command: 'docker images' }, error: 'permission denied' } } })
+  if (mode === 'denied-then-done') out({ type: 'text', sessionID: 'ses_d', part: { text: 'Created new.txt.' } })
+  else process.exitCode = 1
+}
+
+// Saves a file with the content it already has.
+if (mode === 'rewrite-same') {
+  fs.writeFileSync('old.txt', 'old')
+  fs.utimesSync('old.txt', new Date(), new Date(Date.now() + 5000))
+  out({ type: 'text', sessionID: 'ses_n', part: { text: 'Nothing to change.' } })
+}
+
 if (mode === 'crash') {
   process.stderr.write('Configuration is invalid\n')
   process.exitCode = 3

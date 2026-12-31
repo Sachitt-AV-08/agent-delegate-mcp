@@ -12,7 +12,7 @@ You need Node 20 or newer, and at least one of these installed and signed in:
 
 Each person uses their own accounts and quota. Nothing is shared.
 
-Tested on Windows 11 with agy 1.6.2 and opencode 2.0.20. Mac and Linux are untested.
+Tested on Windows 11 with agy 1.6.2 and opencode 2.0.20. It also runs on Linux (agy 1.6.7, opencode 2.7.0). Mac is untested.
 
 ## Install
 
@@ -42,20 +42,22 @@ For that form, clone this repository and run `npm install` in it first.
 
 | Tool | What it does |
 |---|---|
-| `delegate_start` | Start a task: `tool`, `dir`, `task`, optional `session`, `model`, `fallback`, `review`, `verify`, `isolate`, `timeout_sec`, `auto`. Returns a `job_id` |
+| `delegate_start` | Start a task: `tool`, `dir`, `task`, optional `session`, `model`, `fallback`, `review`, `verify`, `isolate`, `timeout_sec`, `idle_sec`, `auto`. Returns a `job_id` |
 | `delegate_result` | Wait up to 55 seconds for that job. Call again while it is `running` |
 | `delegate_cancel` | Stop a job |
 | `delegate_tools` | Show which agents are installed |
 
 A finished job has a `status`, the agent's `reply`, a `sessionId` for follow-ups,
-the files `changed`, and any `denied` permissions.
+the files `changed`, and any `denied` permissions. A job can be `done` and still have
+refused something along the way, so look at `denied` too.
 
 | `status` | Meaning |
 |---|---|
 | `done` | finished, and the `verify` command passed if you gave one |
 | `verify_failed` | the agent finished but your `verify` command failed |
 | `quota` | the model is out of quota or rate limited |
-| `blocked` | a needed permission was refused |
+| `blocked` | a permission was refused, and the agent did not finish or changed nothing |
+| `stalled` | the agent said nothing for `idle_sec` (default 300) and was stopped; files may be half edited |
 | `timeout` | stopped at the time limit; files may be half edited |
 | `cancelled` | stopped on request; files may be half edited |
 | `failed` | see `error` |
@@ -84,15 +86,15 @@ kept in `~/.agent-delegate/worktrees` until you clean them up.
   what the command does, so still read `changed`.
 - **`review`** uses the agent's plan mode and tells it to only read. If any file
   changes anyway, the run is `failed`.
-- **`fallback`** lists models to try in order when one is out of quota or signed
-  out. It only retries while no file has changed. `agy` quota detection reads its
+- **`fallback`** lists models to try in order when one is out of quota, signed
+  out or stuck. It only retries while no file has changed. `agy` quota detection reads its
   log, and has been tested with a simulated log line, not a really exhausted quota.
 - Replies over 20,000 characters are cut and marked `truncated`.
 
 Without `verify`, `done` does not mean the code is right: check it.
 
 Without `isolate`, one job at a time per folder. Jobs are forgotten when the server restarts.
-`changed` compares the folder before and after, so edits you make meanwhile appear
+`changed` compares what the files hold before and after (files over 5 MB: their time and size), so edits you make meanwhile appear
 in it too. It skips `.git`, `node_modules`, `dist`, `build` and similar folders.
 
 ## Safety
@@ -124,7 +126,7 @@ The same thing without MCP:
 agent-delegate agy --dir C:\code\myproject "Fix the failing test in median.mjs"
 ```
 
-`agent-delegate --help` lists the options, including `--verify`, `--review`, `--fallback` and `--isolate`.
+`agent-delegate --help` lists the options, including `--verify`, `--review`, `--fallback`, `--idle` and `--isolate`.
 
 ## Credits
 

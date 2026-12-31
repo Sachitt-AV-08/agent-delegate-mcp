@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 // One command for handing a coding task to Antigravity (agy) or opencode.
 import { spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const IGNORED = new Set(['.git', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.next', 'target'])
+const IGNORED = new Set(['.git', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.next', 'target', '.pytest_cache'])
 // Windows caps a command line near 32k characters and the task travels on it.
 const MAX_TASK = 30000
 // A reply lands in the calling agent's context, so it is capped.
 const MAX_REPLY = 20000
 const VERIFY_TIMEOUT_SEC = 600
+// An agent this long without a word is stuck. A long command inside it is silent too, so do not go much lower.
+const IDLE_SEC = 300
+// Bigger files are compared by time and size: reading them all would hold up every run.
+const MAX_HASH_BYTES = 5_000_000
 const REVIEW_PREFIX = 'Review only: do not edit any file and do not run any command. Read the files you need and report what you find.\n\n'
 const OUT_OF_QUOTA = /rate.?limit|quota|too many requests|resource.?exhausted/i
 
@@ -114,6 +118,15 @@ export function findBin(tool, env = process.env, { platform, delimiter } = { pla
   return candidates.find((c) => exists(c)) ?? null
 }
 
+// What a file holds, so that saving it again unchanged is not a change.
+function fingerprint(file) {
+  const s = fs.statSync(file)
+  const stamp = `${s.mtimeMs}:${s.size}`
+  if (s.size > MAX_HASH_BYTES) return stamp
+  // Unreadable, or locked by another program: fall back to its time and size.
+  try { return createHash('sha1').update(fs.readFileSync(file)).digest('hex') } catch { return stamp }
+}
+
 function snapshot(root) {
   const files = new Map()
   const walk = (dir) => {
@@ -125,8 +138,7 @@ function snapshot(root) {
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) walk(full)
       else if (entry.isFile()) {
-        const s = fs.statSync(full)
-        files.set(path.relative(root, full).replaceAll('\\', '/'), `${s.mtimeMs}:${s.size}`)
+        files.set(path.relative(root, full).replaceAll('\\', '/'), fingerprint(full))
       }
     }
   }
@@ -179,7 +191,7 @@ function execute(file, args, { cwd, env, timeoutSec, signal, shell = false, onSt
 }
 
 // One call to one tool with one model.
-async function attempt({ tool, root, task, session, model, auto, review, timeoutSec, env, onProgress, signal }) {
+async function attempt({ tool, root, task, session, model, auto, review, timeoutSec, idleSec, env, onProgress, signal }) {
   const adapter = TOOLS[tool]
   let bin = findBin(tool, env)
   if (!bin) throw new Error(`${tool} not found: install it or set DELEGATE_${tool.toUpperCase()}_BIN to its path`)
@@ -190,6 +202,8 @@ async function attempt({ tool, root, task, session, model, auto, review, timeout
   const result = { status: 'failed', sessionId: session ?? null, reply: '', denied: [], error: null }
   let stderr = ''
   let buffer = ''
+  let heard = Date.now()
+  let stalled = false
   const handle = (line) => {
     let event
     try { event = JSON.parse(line) } catch { return }
@@ -209,8 +223,15 @@ async function attempt({ tool, root, task, session, model, auto, review, timeout
 
   const ended = await execute(bin, args, {
     cwd: root, env, timeoutSec, signal,
-    watch: adapter.logQuota && checkQuota,
+    watch: (stop) => {
+      checkQuota(stop)
+      if (idleSec && !result.quota && Date.now() - heard > idleSec * 1000) {
+        stalled = true
+        stop()
+      }
+    },
     onStdout: (chunk) => {
+      heard = Date.now()
       const lines = (buffer + chunk).split('\n')
       buffer = lines.pop()
       lines.forEach(handle)
@@ -225,11 +246,16 @@ async function attempt({ tool, root, task, session, model, auto, review, timeout
     result.status = 'cancelled'
   } else if (result.quota) {
     result.status = 'quota'
+  } else if (stalled) {
+    result.status = 'stalled'
+    result.error = `no output for ${idleSec}s, so it was stopped`
   } else if (ended.timedOut) {
     result.status = 'timeout'
     result.error = `stopped after ${timeoutSec}s`
   } else if (result.denied.length) {
     result.status = 'blocked'
+    // It went on after the refusal and came to an end. `run` decides, once it knows what changed.
+    result.completed = ended.code === 0 && result.finished && !result.error && result.reply !== ''
   } else if (ended.code === 0 && result.finished && !result.error) {
     result.status = 'done'
   } else {
@@ -301,7 +327,7 @@ function finishWorktree(tree, task) {
   return info
 }
 
-export async function run({ tool, dir, task, session, model, fallback = [], review = false, verify, isolate = false, auto = false, timeoutSec = 900, env = process.env, onProgress = () => {}, signal }) {
+export async function run({ tool, dir, task, session, model, fallback = [], review = false, verify, isolate = false, auto = false, timeoutSec = 900, idleSec = IDLE_SEC, env = process.env, onProgress = () => {}, signal }) {
   if (!TOOLS[tool]) throw new Error(`tool must be one of: ${Object.keys(TOOLS).join(', ')}`)
   const root = path.resolve(dir ?? '.')
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`folder not found: ${root}`)
@@ -318,12 +344,14 @@ export async function run({ tool, dir, task, session, model, fallback = [], revi
   let last
   let changed
   for (const candidate of [model, ...fallback]) {
-    last = await attempt({ tool, root: workdir, task: prompt, session, model: candidate, auto, review, timeoutSec, env, onProgress, signal })
+    last = await attempt({ tool, root: workdir, task: prompt, session, model: candidate, auto, review, timeoutSec, idleSec, env, onProgress, signal })
     changed = diff(before, snapshot(workdir))
-    attempts.push({ model: candidate ?? 'default', status: last.status, error: last.error })
     const touched = changed.added.length + changed.modified.length + changed.deleted.length
+    // Refused something, found another way and did the work: `denied` still says what was refused.
+    if (last.status === 'blocked' && last.completed && touched) last.status = 'done'
+    attempts.push({ model: candidate ?? 'default', status: last.status, error: last.error })
     // Another model is only safe to try while the folder is as we found it.
-    if (touched || !(last.status === 'quota' || (last.status === 'failed' && last.retryable))) break
+    if (touched || !(last.status === 'quota' || last.status === 'stalled' || (last.status === 'failed' && last.retryable))) break
     if (candidate !== [model, ...fallback].at(-1)) onProgress(`${candidate ?? 'default model'} unavailable, trying the next model`)
   }
 
@@ -356,16 +384,17 @@ const USAGE = `Usage: node delegate.mjs <agy|opencode> [options] <task...>
   --task-file <file>   read the task from a file
   --session <id>       continue an earlier run
   --model <id>         model to use
-  --fallback <ids>     comma-separated models to try if that one is out of quota or signed out
+  --fallback <ids>     comma-separated models to try if that one is out of quota, signed out or stuck
   --isolate            work on a new branch in a separate git worktree
   --review             plan mode: read and report, change nothing
   --verify <command>   run this afterwards, for example "npm test"
   --timeout <seconds>  stop after this long (default: 900)
+  --idle <seconds>     stop when the agent says nothing for this long (default: 300, 0 = off)
   --auto               auto-approve permissions (agy: everything, including commands)
 
 Progress goes to stderr, one JSON result to stdout.
 Exit code: 0 done, 2 blocked on a permission, 3 timeout, 4 check failed,
-5 out of quota, 1 failed.`
+5 out of quota, 6 stalled, 1 failed.`
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -376,6 +405,7 @@ async function main() {
       session: { type: 'string' },
       model: { type: 'string' },
       timeout: { type: 'string' },
+      idle: { type: 'string' },
       auto: { type: 'boolean' },
       fallback: { type: 'string' },
       review: { type: 'boolean' },
@@ -388,6 +418,8 @@ async function main() {
   if (values.help || !tool) return console.log(USAGE)
   const timeoutSec = values.timeout === undefined ? undefined : Number(values.timeout)
   if (timeoutSec !== undefined && !(timeoutSec > 0)) throw new Error('--timeout must be a positive number of seconds')
+  const idleSec = values.idle === undefined ? undefined : Number(values.idle)
+  if (idleSec !== undefined && !(idleSec >= 0)) throw new Error('--idle must be a number of seconds, or 0 to turn it off')
 
   const result = await run({
     tool,
@@ -401,10 +433,11 @@ async function main() {
     isolate: values.isolate,
     verify: values.verify,
     timeoutSec,
+    idleSec,
     onProgress: (line) => process.stderr.write(`[${tool}] ${line}${os.EOL}`),
   })
   console.log(JSON.stringify(result, null, 2))
-  process.exitCode = { done: 0, blocked: 2, timeout: 3, verify_failed: 4, quota: 5 }[result.status] ?? 1
+  process.exitCode = { done: 0, blocked: 2, timeout: 3, verify_failed: 4, quota: 5, stalled: 6 }[result.status] ?? 1
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {

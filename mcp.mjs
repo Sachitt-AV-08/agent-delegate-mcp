@@ -36,7 +36,7 @@ async function settle(j, seconds) {
   return view(j)
 }
 
-function start({ tool, dir, task, session, model, fallback, review, verify, isolate, timeout_sec, auto }) {
+function start({ tool, dir, task, session, model, fallback, review, verify, isolate, timeout_sec, idle_sec, auto }) {
   // A shell command from the client would slip past the client's own permission prompts.
   if (verify && process.env.DELEGATE_ALLOW_VERIFY !== '1') {
     throw new Error('verify is off. Only the owner of this machine can enable it, by setting DELEGATE_ALLOW_VERIFY=1 in the server config. Run the check yourself instead.')
@@ -54,7 +54,7 @@ function start({ tool, dir, task, session, model, fallback, review, verify, isol
 
   const j = { id: randomUUID().slice(0, 8), isolate, tool, dir: path.resolve(dir), started: Date.now(), progress: [], stop: new AbortController() }
   j.done = run({
-    tool, dir, task, session, model, fallback, review, verify, isolate, auto, timeoutSec: timeout_sec, signal: j.stop.signal,
+    tool, dir, task, session, model, fallback, review, verify, isolate, auto, timeoutSec: timeout_sec, idleSec: idle_sec, signal: j.stop.signal,
     onProgress: (line) => { j.progress = [...j.progress, line].slice(-10) },
   }).then(
     (result) => { j.result = result },
@@ -75,17 +75,18 @@ function createServer() {
       task: z.string().describe('Full instructions for the other agent'),
       session: z.string().optional().describe('sessionId from an earlier result, to continue it'),
       model: z.string().optional().describe('Model id. Omit for the tool\'s default'),
-      fallback: z.array(z.string()).optional().describe('Models to try, in order, if that one is out of quota or signed out'),
+      fallback: z.array(z.string()).optional().describe('Models to try, in order, if that one is out of quota, signed out or stuck'),
       isolate: z.boolean().optional().describe('Work on a new git branch in a separate worktree. Set this to run several tasks on one project at once; merge the branch afterwards'),
       review: z.boolean().optional().describe('Plan mode: the agent reads and reports, and must change nothing'),
       verify: z.string().optional().describe('Command to run in the folder afterwards, such as "npm test". Refused unless the user enabled it'),
       timeout_sec: z.number().int().positive().max(3600).optional().describe('Default 900'),
+      idle_sec: z.number().int().min(0).max(3600).optional().describe('Stop when the agent says nothing for this long, and try the next fallback model. Default 300. Raise it for a task with long silent commands; 0 turns it off'),
       auto: z.boolean().optional().describe('Auto-approve permissions. Refused unless the user enabled it'),
     }),
   }, async (input) => reply(start(input)))
 
   server.registerTool('delegate_result', {
-    description: 'Wait for a job and return its status: running, done, verify_failed, blocked, quota, timeout, cancelled or failed. If still running, call again. "done" means the agent finished, not that the code is correct.',
+    description: 'Wait for a job and return its status: running, done, verify_failed, blocked, quota, stalled, timeout, cancelled or failed. If still running, call again. "done" means the agent finished, not that the code is correct.',
     inputSchema: z.object({
       job_id: z.string(),
       wait_sec: z.number().min(0).max(MAX_WAIT).optional().describe('How long to wait before answering. Default 50'),
