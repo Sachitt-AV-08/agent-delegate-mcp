@@ -65,7 +65,7 @@ function start({ tool, dir, task, session, model, fallback, review, verify, isol
 }
 
 function createServer() {
-  const server = new McpServer({ name: 'agent-delegate', version: '0.3.0' })
+  const server = new McpServer({ name: 'agent-delegate', version: '0.4.0' })
 
   server.registerTool('delegate_start', {
     description: 'Start a coding task with Antigravity (agy) or opencode in a project folder. Returns a job_id at once; get the outcome with delegate_result. The other agent edits files on disk, so review the diff and run the tests yourself afterwards. It starts with no knowledge of this conversation: put everything it needs in the task. agy refuses shell commands unless the user allowed them, so do not ask it to run tests. opencode follows the user\'s own permission config and may run commands.',
